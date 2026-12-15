@@ -946,12 +946,16 @@ mod namespaced {
             })
             .unwrap();
 
-        // The long running connection should also fail on next attempt
-        let tx_send_result = tx.send_and_wait(()).await;
-        assert!(
-            tx_send_result.is_err(),
-            "long running connection should fail after workload deletion"
-        );
+        // The long running connection should also fail. Teardown of the existing HBONE stream is
+        // asynchronous, so allow it some time.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tx.send_and_wait(()).await.is_ok() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "long running connection should fail after workload deletion"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
 
         drop(tx);
         assert!(cjh.join().unwrap().is_err());
@@ -2138,16 +2142,48 @@ mod namespaced {
         );
     }
 
+    /// Compares encodings on the stable part of the page: process and tokio series are read at
+    /// scrape time and change between requests (e.g. `process_open_fds` gaining a digit).
     async fn verify_metrics_compression(ztunnel: &TestApp) {
-        let expected = ztunnel.get_metrics("").await.unwrap().len();
+        let expected = stable_metrics(&ztunnel.get_metrics("").await.unwrap());
         for encoding in ["gzip", "zstd", "br"] {
-            let actual = ztunnel.get_metrics(encoding).await.unwrap().len();
-            assert_eq!(
-                actual, expected,
-                "decompression mismatch got: {} want: {}",
-                actual, expected
-            );
+            let actual = stable_metrics(&ztunnel.get_metrics(encoding).await.unwrap());
+            assert_eq!(actual, expected, "decompression mismatch for {encoding}");
         }
+    }
+
+    fn stable_metrics(body: &str) -> String {
+        body.lines()
+            .filter(|l| {
+                let name = ["# HELP ", "# TYPE ", "# UNIT "]
+                    .iter()
+                    .find_map(|p| l.strip_prefix(p))
+                    .unwrap_or(l);
+                !(name.starts_with("process_") || name.starts_with("tokio_"))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn stable_metrics_drops_volatile_series() {
+        let page = "# HELP process_open_fds Number of open file descriptors\n\
+            # TYPE process_open_fds gauge\n\
+            process_open_fds 999\n\
+            # TYPE tokio_num_alive_tasks gauge\n\
+            tokio_num_alive_tasks 3\n\
+            tokio_worker_poll_count_total{worker=\"0\"} 7\n\
+            # TYPE istio_tcp_connections_opened counter\n\
+            istio_tcp_connections_opened_total{reporter=\"source\"} 1\n\
+            # EOF";
+        let later = page
+            .replace("process_open_fds 999", "process_open_fds 1000")
+            .replace("} 7", "} 12");
+        let want = "# TYPE istio_tcp_connections_opened counter\n\
+            istio_tcp_connections_opened_total{reporter=\"source\"} 1\n\
+            # EOF";
+        assert_eq!(stable_metrics(page), want);
+        assert_eq!(stable_metrics(&later), want);
     }
 
     fn resolve_target(resolver: Resolver, target: &str) -> SocketAddr {
